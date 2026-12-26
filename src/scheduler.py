@@ -44,19 +44,19 @@ class SchedulerOutput(BaseOutput):
     prev_sample: torch.Tensor
     pred_original_sample: torch.Tensor = None
 
-def upsample_score_map(local_map):
-    from einops import rearrange, repeat
+def upsample_score_map(local_map, src_shape=None, dst_shape=None):
+    from einops import rearrange
     import torch.nn.functional as F
-    # Nearest neighbor interpolation
-    # reshaped = rearrange(local_map, 'b (h w) -> b h w', h=32, w=32)
-    # upsampled = repeat(reshaped, 'b h w -> b (h 2) (w 2)')
-    # result = rearrange(upsampled, 'b h w -> b (h w)')
 
-    # Cubic linear interpolation
-    reshaped = rearrange(local_map, 'b (h w) -> b 1 h w', h=32, w=32)
-    upsampled = F.interpolate(reshaped, size=(64, 64), mode='bicubic', align_corners=False)
+    if src_shape is None:
+        side = int(round(local_map.shape[-1] ** 0.5))
+        src_shape = (side, local_map.shape[-1] // side)
+    if dst_shape is None:
+        dst_shape = (src_shape[0] * 2, src_shape[1] * 2)
+
+    reshaped = rearrange(local_map, 'b (h w) -> b 1 h w', h=src_shape[0], w=src_shape[1])
+    upsampled = F.interpolate(reshaped, size=dst_shape, mode='bicubic', align_corners=False)
     result = rearrange(upsampled, 'b 1 h w -> b (h w)')
-    
     return result
 
 class Scheduler(SchedulerMixin, ConfigMixin):
@@ -126,9 +126,17 @@ class Scheduler(SchedulerMixin, ConfigMixin):
 
         if local_guidance > 0 and local_scores is not None:
             # Tokens where local_map is True (this means they do not need to be flipped, just keep them as they are)
-            if unknown_map.shape[-1] == 4096:
-                local_scores = upsample_score_map(local_scores)
-            local_map = local_scores < local_guidance  # all the map shape is torch.Size([1, 1024])
+            if local_scores.shape[-1] != unknown_map.shape[-1]:
+                if two_dim_input and (height * width) == unknown_map.shape[-1]:
+                    src_h = max(1, height // 2)
+                    src_w = max(1, width // 2)
+                    if src_h * src_w == local_scores.shape[-1]:
+                        local_scores = upsample_score_map(local_scores, src_shape=(src_h, src_w), dst_shape=(height, width))
+                    else:
+                        local_scores = upsample_score_map(local_scores, dst_shape=(height, width))
+                else:
+                    local_scores = upsample_score_map(local_scores)
+            local_map = local_scores < local_guidance  # all the map shape matches unknown_map
             joint_map = unknown_map & local_map.to(unknown_map.device) # 这一轮中翻转的，且需要保持为原有的token的位置
             # Flip the area that attention does not focus on back to the original image
             pred_original_sample = torch.where(joint_map, ref_latents.view(ref_latents.shape[0], -1), pred_original_sample)

@@ -318,12 +318,15 @@ class ConFluxAttnProcessor2_0:
             key = torch.cat([key, reference_key], dim=2)
             value = torch.cat([value, reference_value], dim=2)
         
-            if hasattr(attn, "reference_strength_factor"):  # to control the strength of raw image
+            cached_mask = getattr(attn, "cached_ref_attn_mask", None)
+            if cached_mask is not None and cached_mask.shape == (query.shape[2], key.shape[2]):
+                attention_mask = cached_mask.to(device=query.device, dtype=query.dtype)
+            elif hasattr(attn, "reference_strength_factor"):  # legacy fallback
                 attention_mask = torch.zeros(
                     query.shape[2], key.shape[2], device=query.device, dtype=query.dtype
                 )
                 reference_n = reference_query.shape[2]
-                bias = torch.log(attn.reference_strength_factor[0])
+                bias = torch.log(attn.reference_strength_factor.to(device=query.device, dtype=query.dtype)[0])
                 attention_mask[-reference_n:, :-reference_n] = bias
                 attention_mask[:-reference_n, -reference_n:] = bias
         else:
@@ -331,24 +334,24 @@ class ConFluxAttnProcessor2_0:
 
         # ------------- visualize attention weights
         if self.capture_attention:
+            capture_attention_mask = None
             if reference_query is not None and reference_key is not None:
                 capture_query = query[:, :, :-reference_query.shape[2]]
                 capture_key = key[:, :, :-reference_key.shape[2]]
-                if hasattr(attn, "reference_strength_factor"):  # to control the strength of raw image
-                    capture_seq_len = capture_query.shape[2]  # 1280
+                if attention_mask is not None:  # to control the strength of raw image
+                    capture_seq_len = capture_query.shape[2]
                     capture_attention_mask = attention_mask[:capture_seq_len, :capture_seq_len]
             else:
                 capture_query = query
                 capture_key = key
 
-            if hasattr(attn, "reference_strength_factor") and capture_attention_mask is not None:
-                # torch.Size([1280, 1280]) -> torch.Size([bs, head, 1280, 1280]) the same with 
+            if capture_attention_mask is not None:
                 capture_attention_mask = capture_attention_mask.unsqueeze(0).unsqueeze(0)
                 capture_attention_mask = capture_attention_mask.expand(capture_query.shape[0], capture_query.shape[1], -1, -1)
  
             scale = 1.0 / (head_dim ** 0.5)
             attention_scores = torch.matmul(capture_query, capture_key.transpose(-2, -1)) * scale
-            if hasattr(attn, "reference_strength_factor") and capture_attention_mask is not None:
+            if capture_attention_mask is not None:
                 attention_scores = attention_scores + capture_attention_mask
             
             attention_probs = F.softmax(attention_scores, dim=-1)
@@ -360,13 +363,13 @@ class ConFluxAttnProcessor2_0:
             # reference attention, if the text emb is not included, it will be meaningless
             if reference_query is not None and reference_key is not None:
                 if encoder_hidden_states is not None:
-                    ref_cap_query = torch.cat([query[:, :, :encoder_hidden_states.shape[2]], query[:, :, -reference_query.shape[2]:]], dim=2)
-                    ref_cap_key = torch.cat([key[:, :, :encoder_hidden_states.shape[2]], key[:, :, -reference_query.shape[2]:]], dim=2)
+                    ref_cap_query = torch.cat([query[:, :, :text_len], query[:, :, -reference_query.shape[2]:]], dim=2)
+                    ref_cap_key = torch.cat([key[:, :, :text_len], key[:, :, -reference_query.shape[2]:]], dim=2)
                 else:
                     ref_cap_query = query[:, :, :-reference_query.shape[2]]
                     ref_cap_key = key[:, :, :-reference_key.shape[2]]
                 ref_cap_scores = torch.matmul(ref_cap_query, ref_cap_key.transpose(-2, -1)) * scale
-                if hasattr(attn, "reference_strength_factor") and capture_attention_mask is not None:
+                if capture_attention_mask is not None:
                     ref_cap_scores = ref_cap_scores + capture_attention_mask
                 ref_cap_probs = F.softmax(ref_cap_scores, dim=-1)
                 ref_cap_text_to_image = ref_cap_probs[:, :, :text_len, text_len:]

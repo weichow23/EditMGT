@@ -11,7 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from PIL import Image
 import torch
 from termcolor import cprint
 from transformers import CLIPTextModelWithProjection, CLIPTokenizer
@@ -23,7 +25,7 @@ from transformers import AutoModel, AutoTokenizer
 from src.scheduler import Scheduler
 from src.local_utils import smooth_local_scores, tokens_to_attn, rescale_scores
 from src.transformer import Transformer2DModel, get_text_encoder_length
-from src.dataset_utils import tokenize_prompt, encode_prompt, process_image
+from src.dataset_utils import tokenize_prompt, encode_prompt, process_image, preprocess_reference_image
 from src.v2_utils import prepare_cond_token
 
 EXAMPLE_DOC_STRING = """
@@ -110,6 +112,8 @@ class Pipeline(DiffusionPipeline):
         self.selected_mask_token = {}
         self.local_scores_list = {}
         self.local_query_text = None
+        self.transformer_autocast_dtype: Optional[torch.dtype] = None
+        self._ref_attn_mask_cache: Dict[Tuple, torch.Tensor] = {}
  
     def safe_decode_latents(self, latents, batch_size, height, width, output_type):
         decode_latents = latents.clone()
@@ -117,7 +121,8 @@ class Pipeline(DiffusionPipeline):
         # Replace the mask token with 0 (pure black)
         decode_latents[decode_latents == mask_token_id] = 0
         
-        needs_upcasting = self.vqvae.dtype == torch.float16 and self.vqvae.config.force_upcast
+        orig_vq_dtype = self.vqvae.dtype
+        needs_upcasting = orig_vq_dtype in (torch.float16, torch.bfloat16) and getattr(self.vqvae.config, "force_upcast", False)
         if needs_upcasting:
             self.vqvae.float()
         
@@ -134,7 +139,7 @@ class Pipeline(DiffusionPipeline):
         decoded = self.image_processor.postprocess(decoded, output_type)
         
         if needs_upcasting:
-            self.vqvae.half()
+            self.vqvae.to(dtype=orig_vq_dtype)
         
         return decoded
         
@@ -145,7 +150,7 @@ class Pipeline(DiffusionPipeline):
         prompt: Optional[Union[List[str], str]] = None,
         height: Optional[int] = None,
         width: Optional[int] = None,
-        num_inference_steps: int = 12,
+        num_inference_steps: int = 16,
         guidance_scale: float = 10.0,
         negative_prompt: Optional[Union[str, List[str]]] = None,
         num_images_per_prompt: Optional[int] = 1,
@@ -167,7 +172,8 @@ class Pipeline(DiffusionPipeline):
         reference_image: PipelineImageInput = None,
         reference_strength: float = 1,
         lora_part_enable: Optional[bool] = False,       
-        lora_scale: Optional[float] = None,           
+        lora_scale: Optional[float] = None,
+        auto_resize_to_1024: bool = True,
     ):
         """
         The call function to the pipeline for generation.
@@ -269,18 +275,44 @@ class Pipeline(DiffusionPipeline):
 
         batch_size = batch_size * num_images_per_prompt
 
-        if height is None:
-            height = self.transformer.config.sample_size * self.vae_scale_factor
+        raw_transformer = getattr(self.transformer, "_orig_mod", self.transformer)
+        has_downsample = bool(getattr(raw_transformer.config, "downsample", False))
+        trained_res = 1024 if has_downsample else 512
+        default_res = getattr(raw_transformer.config, "sample_size", None)
+        default_px = (default_res * self.vae_scale_factor) if default_res is not None else trained_res
 
-        if width is None:
-            width = self.transformer.config.sample_size * self.vae_scale_factor
+        # Determine requested output size (auto-preserving non-square reference image dimensions when omitted)
+        ref_first = None
+        if reference_image is not None:
+            ref_first = reference_image[0] if isinstance(reference_image, list) else reference_image
+        if height is None or width is None:
+            if isinstance(ref_first, Image.Image):
+                ref_w, ref_h = ref_first.size
+                if height is None:
+                    height = ref_h
+                if width is None:
+                    width = ref_w
+            else:
+                if height is None:
+                    height = default_px
+                if width is None:
+                    width = default_px
+
+        target_height, target_width = int(height), int(width)
+        # EditMGT is trained at fixed 1024x1024; by default we edit at the trained resolution and resize back.
+        if auto_resize_to_1024 and (target_height != trained_res or target_width != trained_res):
+            gen_height, gen_width = trained_res, trained_res
+        else:
+            stride_multiple = self.vae_scale_factor * (2 if has_downsample else 1)
+            gen_height = max(stride_multiple, int(round(target_height / stride_multiple)) * stride_multiple)
+            gen_width = max(stride_multiple, int(round(target_width / stride_multiple)) * stride_multiple)
 
         if prompt_embeds is None:
             encoder_hidden_states, prompt_embeds = encode_prompt(
                     [self.text_encoder, self.text_encoder_t5] if self.text_encoder_t5 is not None else self.text_encoder,
                     tokenize_prompt([self.tokenizer, self.tokenizer_t5] if self.tokenizer_t5 is not None else self.tokenizer, prompt, 
-                                    self.transformer.text_encoder_architecture, device=self._execution_device), 
-                    self.transformer.text_encoder_architecture
+                                    raw_transformer.text_encoder_architecture, device=self._execution_device), 
+                    raw_transformer.text_encoder_architecture
                 )
 
         prompt_embeds = prompt_embeds.repeat(num_images_per_prompt, 1)
@@ -297,8 +329,8 @@ class Pipeline(DiffusionPipeline):
                 negative_encoder_hidden_states, negative_prompt_embeds = encode_prompt(
                     [self.text_encoder, self.text_encoder_t5] if self.text_encoder_t5 is not None else self.text_encoder,
                     tokenize_prompt([self.tokenizer, self.tokenizer_t5] if self.tokenizer_t5 is not None else self.tokenizer, negative_prompt, 
-                                    self.transformer.text_encoder_architecture, device=self._execution_device), 
-                    self.transformer.text_encoder_architecture
+                                    raw_transformer.text_encoder_architecture, device=self._execution_device), 
+                    raw_transformer.text_encoder_architecture
                 )        
 
             negative_prompt_embeds = negative_prompt_embeds.repeat(num_images_per_prompt, 1)
@@ -306,18 +338,22 @@ class Pipeline(DiffusionPipeline):
             prompt_embeds = torch.concat([negative_prompt_embeds, prompt_embeds])
             encoder_hidden_states = torch.concat([negative_encoder_hidden_states, encoder_hidden_states])
 
+        transformer_dtype = raw_transformer.embed.conv.weight.dtype
+        encoder_hidden_states = encoder_hidden_states.to(device=self._execution_device, dtype=transformer_dtype)
+        prompt_embeds = prompt_embeds.to(device=self._execution_device, dtype=transformer_dtype)
+
         # Note that the micro conditionings _do_ flip the order of width, height for the original size
         # and the crop coordinates. This is how it was done in the original code base
         micro_conds = torch.tensor(
             [
-                width,
-                height,
+                gen_width,
+                gen_height,
                 micro_conditioning_crop_coord[0],
                 micro_conditioning_crop_coord[1],
                 micro_conditioning_aesthetic_score,
             ],
             device=self._execution_device,
-            dtype=encoder_hidden_states.dtype,
+            dtype=transformer_dtype,
         )
         micro_conds = micro_conds.unsqueeze(0)
         micro_conds = micro_conds.expand(2 * batch_size if guidance_scale > 1.0 else batch_size, -1)
@@ -326,12 +362,12 @@ class Pipeline(DiffusionPipeline):
 
         starting_mask_ratio = 1.0
 
+        lat_h = gen_height // self.vae_scale_factor
+        lat_w = gen_width // self.vae_scale_factor
         if mask_image is not None:
-            mask = self.mask_processor.preprocess(
-                mask_image, height // self.vae_scale_factor, width // self.vae_scale_factor
-            )
+            mask = self.mask_processor.preprocess(mask_image, lat_h, lat_w)
 
-        shape = (batch_size, height // self.vae_scale_factor, width // self.vae_scale_factor)
+        shape = (batch_size, lat_h, lat_w)
         latents = torch.full(
             shape, self.scheduler.config.mask_token_id, dtype=torch.long, device=self._execution_device
         )  # 1024: torch.Size([bs, 64, 64])  512: torch.Size([bs, 32, 32])
@@ -339,28 +375,61 @@ class Pipeline(DiffusionPipeline):
 
         if reference_image is not None: 
             if isinstance(reference_image, list):
-                reference_image = [process_image(img, size=height)['image'].to(dtype=self.vqvae.dtype, device=self._execution_device).unsqueeze(0) for img in reference_image]
+                reference_image = [
+                    preprocess_reference_image(img, gen_height, gen_width).to(
+                        dtype=self.vqvae.dtype, device=self._execution_device
+                    ).unsqueeze(0)
+                    for img in reference_image
+                ]
                 reference_image = torch.cat(reference_image, dim=0)
             else:
-                reference_image = process_image(reference_image, size=height)['image'].to(dtype=self.vqvae.dtype, device=self._execution_device) 
-                reference_image = reference_image.unsqueeze(0)
+                reference_image = preprocess_reference_image(reference_image, gen_height, gen_width).to(
+                    dtype=self.vqvae.dtype, device=self._execution_device
+                ).unsqueeze(0)
 
             reference_image_hidden_states = prepare_cond_token(split_vae_encode=None, pixel_values=reference_image, vq_model=self.vqvae)
-            reference_image_hidden_states = reference_image_hidden_states.reshape(-1, height // self.vae_scale_factor, width // self.vae_scale_factor) # 处理和训练保持了一致
+            reference_image_hidden_states = reference_image_hidden_states.reshape(-1, lat_h, lat_w)
 
             if mask_image is not None:
                 latents = reference_image_hidden_states
                 mask = mask.reshape(mask.shape[0], latents.shape[-2], latents.shape[-1]).bool().to(latents.device)
                 latents[mask] = self.scheduler.config.mask_token_id  # replace the mask region needs update
                 starting_mask_ratio = mask.sum() / latents.numel()
-            
-        if reference_strength != 1:
-            for name, module in self.transformer.named_modules():
-                if not name.endswith(".attn"):
-                    continue
-                module.reference_strength_factor = torch.ones(1, 1) * reference_strength
+
+        # Precompute attention_mask once per call (and clear stale mask when reference_strength == 1.0)
+        if '_' not in raw_transformer.text_encoder_architecture:
+            txt_seq_len = encoder_hidden_states.shape[1]
+        else:
+            txt_seq_len = get_text_encoder_length(raw_transformer.text_encoder_architecture, return_main=True)
+        tok_h = (lat_h // 2) if has_downsample else lat_h
+        tok_w = (lat_w // 2) if has_downsample else lat_w
+        img_seq_len = tok_h * tok_w
+
+        ref_attn_mask = None
+        if reference_image is not None and abs(float(reference_strength) - 1.0) > 1e-6:
+            seq_total = txt_seq_len + 2 * img_seq_len
+            cache_key = (seq_total, img_seq_len, str(self._execution_device), transformer_dtype, float(reference_strength))
+            ref_attn_mask = self._ref_attn_mask_cache.get(cache_key)
+            if ref_attn_mask is None:
+                ref_attn_mask = torch.zeros(seq_total, seq_total, device=self._execution_device, dtype=transformer_dtype)
+                bias = math.log(float(reference_strength))
+                ref_attn_mask[-img_seq_len:, :-img_seq_len] = bias
+                ref_attn_mask[:-img_seq_len, -img_seq_len:] = bias
+                self._ref_attn_mask_cache[cache_key] = ref_attn_mask
+
+        for name, module in raw_transformer.named_modules():
+            if not name.endswith(".attn"):
+                continue
+            module.cached_ref_attn_mask = ref_attn_mask
+            if hasattr(module, "reference_strength_factor"):
+                delattr(module, "reference_strength_factor")
 
         intermediate_latents = {}
+        up_sample_rope = not has_downsample
+        img_ids = _prepare_latent_image_ids(lat_h, lat_w, self._execution_device, torch.long, up_sample=up_sample_rope)
+        txt_ids = torch.zeros(txt_seq_len, 3, device=self._execution_device, dtype=transformer_dtype)
+        reference_image_ids = img_ids if reference_image is not None else None
+        use_autocast = self.transformer_autocast_dtype is not None and self._execution_device.type == "cuda"
         
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             timesteps_iter = enumerate(self.scheduler.timesteps)
@@ -374,43 +443,38 @@ class Pipeline(DiffusionPipeline):
                     model_input = latents
                     if reference_image is not None:
                         reference_input = reference_image_hidden_states
-                    
-                img_ids = _prepare_latent_image_ids(model_input.shape[-2], model_input.shape[-1],
-                                                    model_input.device, model_input.dtype, up_sample=height!=1024) # torch.Size([1024, 3])
-                
-                if '_' not in self.transformer.text_encoder_architecture:
-                    txt_ids = torch.zeros(encoder_hidden_states.shape[1],3).to(device = encoder_hidden_states.device, dtype = encoder_hidden_states.dtype)
-                else:
-                    txt_ids = torch.zeros(get_text_encoder_length(self.transformer.text_encoder_architecture, return_main=True),3).to(device = encoder_hidden_states.device, dtype = encoder_hidden_states.dtype)
-                
-                # image edit
-                if reference_image is not None:
-                    reference_image_ids = _prepare_latent_image_ids(reference_input.shape[-2], reference_input.shape[-1], 
-                                                            reference_input.device, reference_input.dtype, up_sample=height!=1024)
-                    model_output = self.transformer(
-                        hidden_states = model_input,
-                        micro_conds=micro_conds,
-                        pooled_projections=prompt_embeds,
-                        encoder_hidden_states=encoder_hidden_states,
-                        img_ids = img_ids,
-                        txt_ids = txt_ids,
-                        timestep = torch.tensor([timestep]*model_input.shape[0], device=model_input.device, dtype=torch.long),
-                        reference_image_hidden_states=reference_input.to(dtype=model_input.dtype, device=model_input.device),
-                        reference_image_ids=reference_image_ids,
-                        joint_attention_kwargs={"scale": lora_scale},
-                        lora_part_enable=lora_part_enable,
-                    )
-                else:
-                    # text to image
-                    model_output = self.transformer(
-                        hidden_states = model_input,
-                        micro_conds=micro_conds,
-                        pooled_projections=prompt_embeds,
-                        encoder_hidden_states=encoder_hidden_states,
-                        img_ids = img_ids,
-                        txt_ids = txt_ids,
-                        timestep = torch.tensor([timestep]*model_input.shape[0], device=model_input.device, dtype=torch.long),
-                    )
+
+                timestep_tensor = torch.tensor([timestep] * model_input.shape[0], device=model_input.device, dtype=torch.long)
+
+                # image edit / text to image
+                with torch.autocast("cuda", dtype=self.transformer_autocast_dtype, enabled=use_autocast):
+                    if reference_image is not None:
+                        model_output = self.transformer(
+                            hidden_states=model_input,
+                            micro_conds=micro_conds,
+                            pooled_projections=prompt_embeds,
+                            encoder_hidden_states=encoder_hidden_states,
+                            img_ids=img_ids,
+                            txt_ids=txt_ids,
+                            timestep=timestep_tensor,
+                            reference_image_hidden_states=reference_input.to(dtype=model_input.dtype, device=model_input.device),
+                            reference_image_ids=reference_image_ids,
+                            joint_attention_kwargs={"scale": lora_scale},
+                            lora_part_enable=lora_part_enable,
+                        )
+                    else:
+                        model_output = self.transformer(
+                            hidden_states=model_input,
+                            micro_conds=micro_conds,
+                            pooled_projections=prompt_embeds,
+                            encoder_hidden_states=encoder_hidden_states,
+                            img_ids=img_ids,
+                            txt_ids=txt_ids,
+                            timestep=timestep_tensor,
+                        )
+
+                # Keep CFG & softmax/multinomial sampling in FP32 for numerical fidelity
+                model_output = model_output.float()
 
                 if guidance_scale > 1.0:
                     uncond_logits, cond_logits = model_output.chunk(2)  # uncond comes before concat
@@ -419,10 +483,10 @@ class Pipeline(DiffusionPipeline):
                 current_attention, local_stacked, _ = tokens_to_attn(pipe=self, global_enable=False, prompt=prompt)
 
                 local_scores = rescale_scores(local_stacked) # [bs, seq]
-                local_scores = smooth_local_scores(local_scores, method='adaptive', strength=1.0) # smoothen
+                local_scores = smooth_local_scores(local_scores, method='adaptive', strength=1.0, spatial_shape=(tok_h, tok_w)) # smoothen
 
                 latents = self.scheduler.step(
-                    model_output=model_output,  # torch.Size([1, 8192, 32, 32])
+                    model_output=model_output,  # torch.Size([1, 8192, lat_h, lat_w])
                     timestep=timestep,
                     sample=latents,
                     generator=generator,
@@ -430,8 +494,8 @@ class Pipeline(DiffusionPipeline):
                     # local
                     local_guidance=self.local_guidance,
                     local_scores=local_scores, # [batch, seq]
-                    ref_latents=reference_image_hidden_states if reference_image is not None else None, # torch.Size([1, 32, 32])
-                ).prev_sample   # torch.Size([1, 32, 32])
+                    ref_latents=reference_image_hidden_states if reference_image is not None else None,
+                ).prev_sample
 
                 # See Attention: Decode intermediate images at target steps
                 if return_target_step_images is not None:
@@ -453,12 +517,19 @@ class Pipeline(DiffusionPipeline):
         if output_type == "latent":
             output = latents
         else:
-            output = self.safe_decode_latents(latents=latents, batch_size=batch_size, height=height, width=width, output_type=output_type)
+            output = self.safe_decode_latents(latents=latents, batch_size=batch_size, height=gen_height, width=gen_width, output_type=output_type)
+            if output_type == "pil" and (target_width != gen_width or target_height != gen_height):
+                output = [img.resize((target_width, target_height), Image.BICUBIC) for img in output]
         
         # See Attention: Decode intermediate images at target steps
         if return_target_step_images:
-            intermediate_output = [self.safe_decode_latents(latents=l, batch_size=batch_size, height=height, 
-                                                            width=width, output_type=output_type) for l in intermediate_latents.values()]
+            intermediate_output = [self.safe_decode_latents(latents=l, batch_size=batch_size, height=gen_height, 
+                                                            width=gen_width, output_type=output_type) for l in intermediate_latents.values()]
+            if output_type == "pil" and (target_width != gen_width or target_height != gen_height):
+                intermediate_output = [
+                    [img.resize((target_width, target_height), Image.BICUBIC) for img in step_imgs]
+                    for step_imgs in intermediate_output
+                ]
 
         self.maybe_free_model_hooks()
 

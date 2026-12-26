@@ -685,14 +685,24 @@ class Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOriginal
             If `return_dict` is True, an [`~models.transformer_2d.Transformer2DModelOutput`] is returned, otherwise a
             `tuple` where the first element is the sample tensor.
         """
+        body_dtype = self.embed.conv.weight.dtype
+        use_fp32_ctx_bridge = (
+            self.context_embedder.weight.dtype == torch.float32
+            and body_dtype != torch.float32
+        )
+
         if self.connector_type is not None and self.connector_type != 'none':
             if self.connector_type == 'qformer':
                 timestep_emb = get_timestep_embedding(timestep.to(hidden_states.dtype) * 1000, self.inner_dim)
                 encoder_hidden_states = self.connector(
                     encoder_hidden_states, timestep_embedding=timestep_emb.unsqueeze(dim=1)
                 )
+            elif use_fp32_ctx_bridge:
+                with torch.autocast(device_type=encoder_hidden_states.device.type, enabled=False):
+                    encoder_hidden_states = self.connector(encoder_hidden_states.float())
+                encoder_hidden_states = encoder_hidden_states.to(body_dtype)
             else:
-                encoder_hidden_states = self.connector(encoder_hidden_states.to(self.dtype))
+                encoder_hidden_states = self.connector(encoder_hidden_states.to(body_dtype))
         
         micro_cond_encode_dim = 256 # same as self.config.micro_cond_encode_dim = 256 from amused
         micro_cond_embeds = get_timestep_embedding(
@@ -701,11 +711,18 @@ class Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOriginal
         micro_cond_embeds = micro_cond_embeds.reshape((hidden_states.shape[0], -1)) # shape of micro_cond_embeds [2, 1280]  
 
         pooled_projections = torch.cat([pooled_projections, micro_cond_embeds], dim=1) # [2, 768] [2, 1280] -> [2, 2048] # [2, 1024] [2, 1280] -> [2, 2304]
-        pooled_projections = pooled_projections.to(dtype=self.dtype)
+        pooled_projections = pooled_projections.to(dtype=body_dtype)
         pooled_projections = self.cond_embed(pooled_projections).to(encoder_hidden_states.dtype)    
 
-        encoder_hidden_states = self.context_embedder(encoder_hidden_states) # 1024 -> 1024 
-        encoder_hidden_states = self.encoder_proj_layer_norm(encoder_hidden_states) # to figure out how many parameters here
+        if use_fp32_ctx_bridge:
+            # Keep text projection and normalization in FP32 when running half precision for numerical stability.
+            with torch.autocast(device_type=encoder_hidden_states.device.type, enabled=False):
+                encoder_hidden_states = self.context_embedder(encoder_hidden_states.float())
+                encoder_hidden_states = self.encoder_proj_layer_norm(encoder_hidden_states)
+            encoder_hidden_states = encoder_hidden_states.to(body_dtype)
+        else:
+            encoder_hidden_states = self.context_embedder(encoder_hidden_states) # 1024 -> 1024 
+            encoder_hidden_states = self.encoder_proj_layer_norm(encoder_hidden_states) # to figure out how many parameters here
 
         hidden_states = self.embed(hidden_states) # output will be [2,768,16,16] # [2, 1024, 16, 16] 
         hidden_states = self.down_block(hidden_states)

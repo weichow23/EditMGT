@@ -160,6 +160,26 @@ def process_image(image, size, norm=False):
     return {"image": image, "micro_conds": micro_conds}
 
 
+def preprocess_reference_image(image, height, width, norm=False):
+    """Deterministic inference preprocessing supporting arbitrary (height, width) without RandomCrop."""
+    if isinstance(image, torch.Tensor):
+        if image.ndim == 3:
+            image = image.unsqueeze(0)
+        if image.shape[-2:] != (height, width):
+            image = torch.nn.functional.interpolate(image, size=(height, width), mode="bilinear", align_corners=False)
+        return image[0]
+
+    image = exif_transpose(image)
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    if image.size != (width, height):
+        image = image.resize((width, height), Image.BICUBIC)
+    tensor = transforms.ToTensor()(image)
+    if norm:
+        tensor = transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True)(tensor)
+    return tensor
+
+
 class HDFSParquetDataset(IterableDataset):
     def __init__(self, root_dir, tokenizer=None, 
                  size=512, text_encoder_architecture='CLIP', norm=False,

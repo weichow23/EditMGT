@@ -155,31 +155,39 @@ def find_query_token_positions(tokenizer, text_encoder_architecture, prompt: str
         traceback.print_exc()
         return []
 
-def smooth_local_scores(local_scores, method='gaussian', strength=1.0, preserve_peaks=True):
+def smooth_local_scores(local_scores, method='gaussian', strength=1.0, preserve_peaks=True, spatial_shape=None):
     """
     Smooths local scores to make high-value areas more coherent.
 
     Args:
-    local_scores: torch.Tensor, shape [1, 1024] or [1, 32, 32]
+    local_scores: torch.Tensor, shape [bs, seq] or [bs, h, w]
     method: str, smoothing method ('gaussian', 'bilateral', 'morphology', 'adaptive')
     strength: float, smoothing strength (0.5-2.0)
     preserve_peaks: bool, whether to preserve the original peaks
+    spatial_shape: optional (h, w) tuple for arbitrary non-square token grids
 
     Returns:
     smoothed_scores: torch.Tensor, smoothed scores
     """
     if local_scores is None:
         return None
-    # Ensure input is in the format [1, 32, 32]
-    if local_scores.shape[-1] == 1024:
-        scores_2d = local_scores.reshape(1, 32, 32)
-    elif local_scores.shape[-1] == 4096:
-        scores_2d = local_scores.reshape(1, 64, 64)
+    was_flat = local_scores.ndim == 2
+    if was_flat:
+        if spatial_shape is not None:
+            h_tok, w_tok = spatial_shape
+            scores_2d = local_scores.reshape(local_scores.shape[0], h_tok, w_tok)
+        elif local_scores.shape[-1] == 1024:
+            scores_2d = local_scores.reshape(local_scores.shape[0], 32, 32)
+        elif local_scores.shape[-1] == 4096:
+            scores_2d = local_scores.reshape(local_scores.shape[0], 64, 64)
+        else:
+            side = int(round(local_scores.shape[-1] ** 0.5))
+            scores_2d = local_scores.reshape(local_scores.shape[0], side, local_scores.shape[-1] // side)
     else:
         scores_2d = local_scores
     
     # Convert to numpy for processing
-    scores_np = scores_2d.squeeze(0).cpu().numpy()
+    scores_np = scores_2d.squeeze(0).float().cpu().numpy()
     original_scores = scores_np.copy()
     
     if method == 'gaussian':
@@ -230,9 +238,7 @@ def smooth_local_scores(local_scores, method='gaussian', strength=1.0, preserve_
 
     result = torch.from_numpy(smoothed).unsqueeze(0).to(local_scores.device)
     
-    if local_scores.shape[-1] == 1024:
-        result = result.reshape(1, 1024)
-    elif local_scores.shape[-1] == 4096:
-        result = result.reshape(1, 4096)
+    if was_flat:
+        result = result.reshape(local_scores.shape[0], -1)
     
     return result
