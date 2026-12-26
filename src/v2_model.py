@@ -5,7 +5,11 @@ from diffusers import VQModel
 from src.scheduler import Scheduler
 from src.pipeline import Pipeline
 from src.transformer import get_text_encoder_length
-from termcolor import cprint
+try:
+    from termcolor import cprint
+except ImportError:
+    def cprint(text, *args, **kwargs):
+        print(text)
 
 negative_prompt = "worst quality, low quality, low res, blurry, distortion, watermark, logo, signature, text, jpeg artifacts, signature, sketch, duplicate, ugly, identifying mark"
 

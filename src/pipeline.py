@@ -15,7 +15,11 @@ import math
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from PIL import Image
 import torch
-from termcolor import cprint
+try:
+    from termcolor import cprint
+except ImportError:
+    def cprint(text, *args, **kwargs):
+        print(text)
 from transformers import CLIPTextModelWithProjection, CLIPTokenizer
 from diffusers.image_processor import PipelineImageInput, VaeImageProcessor
 from diffusers.models import VQModel
@@ -114,6 +118,15 @@ class Pipeline(DiffusionPipeline):
         self.local_query_text = None
         self.transformer_autocast_dtype: Optional[torch.dtype] = None
         self._ref_attn_mask_cache: Dict[Tuple, torch.Tensor] = {}
+
+    @property
+    def _execution_device(self):
+        if hasattr(self, "transformer") and isinstance(self.transformer, torch.nn.Module):
+            try:
+                return next(self.transformer.parameters()).device
+            except StopIteration:
+                pass
+        return super()._execution_device
  
     def safe_decode_latents(self, latents, batch_size, height, width, output_type):
         decode_latents = latents.clone()

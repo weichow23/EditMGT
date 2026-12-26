@@ -3,7 +3,11 @@ import math
 import torch
 from dataclasses import dataclass
 from typing import List, Optional, Tuple, Union
-from termcolor import cprint
+try:
+    from termcolor import cprint
+except ImportError:
+    def cprint(text, *args, **kwargs):
+        print(text)
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.utils import BaseOutput
 from diffusers.schedulers.scheduling_utils import SchedulerMixin

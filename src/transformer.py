@@ -6,7 +6,11 @@ import os
 import json
 import torch.nn as nn
 import torch.nn.functional as F
-from termcolor import cprint
+try:
+    from termcolor import cprint
+except ImportError:
+    def cprint(text, *args, **kwargs):
+        print(text)
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.loaders import LoraLoaderMixin, FromOriginalModelMixin, PeftAdapterMixin
 from diffusers.models.attention import FeedForward
@@ -24,7 +28,10 @@ from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.resnet import Downsample2D, Upsample2D
 from diffusers.models.normalization import RMSNorm
 from diffusers.models.embeddings import TimestepEmbedding, get_timestep_embedding
-from peft import LoraConfig
+try:
+    from peft import LoraConfig
+except ImportError:
+    LoraConfig = None
 from src.v2_utils import MLPProjector, LinearProjector, FusedMLPProjector, PerceiverResampler, ConFluxAttnProcessor2_0, enable_lora
 from src.dataset_utils import get_encode_hidden_state_len
 
@@ -746,7 +753,7 @@ class Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOriginal
         else:
             lora_scale = 1.0
 
-        if USE_PEFT_BACKEND:
+        if USE_PEFT_BACKEND and LoraConfig is not None:
             # weight the lora layers by setting `lora_scale` for each PEFT layer
             scale_lora_layers(self, lora_scale)
         else:
@@ -927,7 +934,7 @@ class Transformer2DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOriginal
         # torch.Size([2, 1024, 64, 64]) for 1024; torch.Size([2, 1024, 32, 32]) for 512
         hidden_states = self.up_block(hidden_states)
 
-        if USE_PEFT_BACKEND:
+        if USE_PEFT_BACKEND and LoraConfig is not None:
             # remove `lora_scale` from each PEFT layer
             unscale_lora_layers(self, lora_scale)
         

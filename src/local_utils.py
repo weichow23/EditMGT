@@ -1,5 +1,8 @@
 # Copyright 2025 EditMGT Team. All rights reserved.
-import cv2
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 import torch
 import torch.nn.functional as F
 import numpy as np
@@ -7,7 +10,11 @@ from scipy import ndimage
 from scipy.ndimage import gaussian_filter
 from typing import List
 from src.dataset_utils import tokenize_prompt
-from termcolor import cprint
+try:
+    from termcolor import cprint
+except ImportError:
+    def cprint(text, *args, **kwargs):
+        print(text)
 
 def tokens_to_attn(pipe, global_enable=False, prompt:str=None):
     """

@@ -7,11 +7,19 @@ import torch
 import torch.nn as nn
 from typing import Any, Optional, Type, List
 from collections import OrderedDict
-from termcolor import cprint
+try:
+    from termcolor import cprint
+except ImportError:
+    def cprint(text, *args, **kwargs):
+        print(text)
 from diffusers.models.attention_processor import Attention
 import torch.nn.functional as F
 from diffusers.models.embeddings import apply_rotary_emb
-from peft.tuners.tuners_utils import BaseTunerLayer
+try:
+    from peft.tuners.tuners_utils import BaseTunerLayer
+except ImportError:
+    class BaseTunerLayer:
+        pass
 
 class enable_lora:
     # for controling if lora is enable.

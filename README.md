@@ -100,6 +100,19 @@ We provide a standard example script:
 python3 infer.py
 ```
 
+### 🧩 ComfyUI Support
+This repository can be installed directly as a ComfyUI custom node:
+
+```shell
+cd ComfyUI/custom_nodes
+git clone https://github.com/weichow23/EditMGT.git
+pip install "diffusers>=0.32.1"
+```
+
+Restart ComfyUI and search for **`EditMGT Loader`** and **`EditMGT Image Edit`** (or drag and drop `workflows/editmgt_comfyui.json` into ComfyUI).
+- Default `fp16` precision uses ~13.6 GB VRAM; enable `offload_text_encoder` in `EditMGT Loader` to reduce peak VRAM on 12 GB GPUs.
+- Weights are automatically downloaded from `WeiChow/EditMGT` on Hugging Face, or you can point `model_path` to a local checkpoint directory (or `ComfyUI/models/editmgt/<dir>`).
+
 ### 🃏 GEditBench-EN
 We also provide evaluation scripts for GEditBench. Refer to the [Official Repo](https://github.com/stepfun-ai/Step1X-Edit/blob/main/GEdit-Bench/EVAL.md) for implementation details.
 

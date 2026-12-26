@@ -75,6 +75,7 @@ def init_edit_mgt(
         tokenizer_t5=tokenizer_gemma,
     )
     pipe.transformer_autocast_dtype = autocast_dtype
-    pipe = pipe.to(device)
+    if str(device) != "cpu":
+        pipe = pipe.to(device)
 
     return pipe

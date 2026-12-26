@@ -1,16 +1,24 @@
 # Copyright 2025 EditMGT Team. All rights reserved.
 import os
-from termcolor import cprint
+try:
+    from termcolor import cprint
+except ImportError:
+    def cprint(text, *args, **kwargs):
+        print(text)
 import torch
 import random
 from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
 from PIL.ImageOps import exif_transpose
-import pyarrow.parquet as pq
+try:
+    import pyarrow.parquet as pq
+    import pyarrow.fs as fs
+except ImportError:
+    pq = None
+    fs = None
 import yaml
 from torch.utils.data import IterableDataset
-import pyarrow.fs as fs
 import io
 import json
 
